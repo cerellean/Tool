@@ -1,0 +1,620 @@
+# 中兴 F7005TV3（电信 HW V3.1）不拆机刷 ImmortalWrt 教程
+
+> **固件来源**：恩山论坛帖《中兴 F7005TV3（电信 HW V3.1）原生编译ZWRT固件分享，含配套initramfs和TTL教程》
+> 压缩包内包含：`initramfs.itb`（内存版）、`sysupgrade.bin`（正式包）、`ttl-flash-*.md`（TTL 刷机说明）。
+>
+> 本文是**不拆机**路线：不需要开壳、不需要 TTL、不需要焊接，只需要原厂 telnet + 一台电脑。
+> 本教程在 HW V3.1 / vid=4 / 256M Winbond / RTL8221B 的机器上实测通过（ImmortalWrt 25.12-SNAPSHOT，内核 7.3.7）。
+
+---
+
+## 0. 为什么能不拆机
+
+1. 原厂固件开着 **telnet**：`root` / `Zte521`，登录即 root shell；
+2. 原厂 `/bin/nand` 能按偏移读写 flash，只要求先打开写保护（见第 4 节）；
+3. U-Boot（2021.01）支持 `nand read` + `bootm <addr>#config-1`（FIT 格式），所以内存版可以直接放在原厂 B 槽（0x4700000）里启动；
+4. 压缩包里的 `initramfs.itb` 自带**新分区表**（kernel 16M@0x1700000 + ubi 216M@0x2700000），进入内存版后就能对 mtd7 做 `ubiformat` 并 `sysupgrade`。
+
+**唯一需要人工加工的地方**：包里的内核是裸 FIT，但内置 cmdline 是
+
+```
+earlycon console=ttyAMA0,115200n8 rootfstype=squashfs ro rootwait
+```
+
+没有 `root=`，而且内核强制使用内置 cmdline（CONFIG_CMDLINE_FORCE），U-Boot 传的 bootargs 无效。必须原地替换成（65 字节以内，**必须保留 console**）：
+
+```
+console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs
+```
+
+（63 字节，剩余补 NUL。）**漏掉 `console=` 会“静默假死”**：系统其实可能已经起来一部分，但串口/控制台没有任何输出，看不到错误，也无法判断卡在哪。这一步由附录脚本自动完成。
+
+---
+
+## 1. 风险（务必先读）
+
+- 全程有**两次“盲重启”**（没有串口回显）：
+  - 第一次：写完内存版 + env 后重启，进内存版。**可以回退**——`bootcmd` 末尾带 `zxboot`，内存版起不来会自动回原厂；
+  - 第二次：`sysupgrade` 完成后重启，进正式系统。**这次失败只能拆机接 TTL 救**。
+- 所以第 3 节的整片备份是**硬性要求**，没有备份不要开始。
+- 刷机后原厂系统（kernel1/rootfs1/plugin_data）会被覆盖；原厂的 `usercfg`/`parameter tags`（PON 校准、LOID、MAC/SN）**不会动**。
+
+---
+
+## 2. 准备
+
+### 2.1 固件
+
+从上面的论坛帖下载压缩包，解压出：
+
+- `initramfs.itb`
+- `sysupgrade.bin`
+
+> 先确认这是 **F7005TV3 / HW V3.1** 的包，且包内 `ttl-flash-*.md` 写的布局是
+> `kernel 16M @ 0x1700000` + `ubi 216M @ 0x2700000`（本教程的地址全部基于这个布局）。
+> 若包内写的是 `0x900000` 之类的旧布局，不要按本教程刷。
+>
+> Windows 下没有 `md5sum` 时，可用 `certutil -hashfile 文件名 MD5` 或 PowerShell 的 `Get-FileHash -Algorithm MD5`。
+
+### 2.2 电脑
+
+- 安装 Python 3（只用标准库，不需要装任何包）；
+- 把**附录里的脚本**保存为 `fw_tool.py`（放在一个空目录，例如 `D:\f7005\`）；
+- 把 `initramfs.itb`、`sysupgrade.bin` 也放进这个目录；
+- 电脑网卡设固定 IP **192.168.1.100/24**（不要设网关），用网线连接光猫任意 LAN 口。
+
+### 2.3 目录里最终会有
+
+```
+fw_tool.py
+initramfs.itb
+sysupgrade.bin
+        ↓ 脚本生成
+initramfs2_16m.bin       内存版（可写 u-boot 分区，16MiB 对齐）
+kernel_patched.fit       打好 cmdline 的内核
+sysupgrade_patched.bin   可直接 sysupgrade 的包
+env0.bin                 从设备导出的原厂 env 扇区
+env_stage1.bin           bootcmd → 0x4700000（内存版）
+env_stage2.bin           bootcmd → 0x1700000（正式内核）
+```
+
+---
+
+## 3. 在电脑上转制固件
+
+```bash
+# 1) 内存版：DTB 去掉分区只读 + 补齐 16MiB
+python fw_tool.py init initramfs.itb initramfs2_16m.bin
+# 输出类似：init ok ... removed read-only: ['u-boot', 'others', ...]
+
+# 2) 内核：替换内置 cmdline 并重算 FIT 的 crc32/sha1
+python fw_tool.py kernel sysupgrade.bin kernel_patched.fit
+
+# 3) 把新内核装回 sysupgrade 包
+python fw_tool.py repack sysupgrade.bin kernel_patched.fit sysupgrade_patched.bin
+```
+
+三个文件都在当前目录生成。记下它们的 md5（可选，用于传输后核对）：
+
+```bash
+md5sum initramfs2_16m.bin kernel_patched.fit sysupgrade_patched.bin
+```
+
+---
+
+## 4. 设备端：登录、备份、导出 env
+
+### 4.1 起 HTTP 服务（电脑上另开一个窗口）
+
+```bash
+python fw_tool.py serve 9009 .
+```
+
+它同时支持下载（GET）和上传（PUT），光猫会用它传文件。
+
+### 4.2 登录原厂 telnet
+
+```bash
+telnet 192.168.1.1        # 账号 root，密码 Zte521
+```
+
+### 4.3 整片备份（必须做）
+
+```bash
+curl -T /dev/mtd0 http://192.168.1.100:9009/mtd0.bin
+md5sum /dev/mtd0
+```
+
+电脑端核对 `mtd0.bin` 的 md5 与设备输出一致。**这个 256MB 文件是唯一的原厂恢复手段，务必保存好。**
+
+### 4.4 导出原厂 U-Boot 环境变量扇区
+
+```bash
+nand kread /dev/mtd1 0x280000 0x20000 /upgtempfile/env0.bin
+curl -T /upgtempfile/env0.bin http://192.168.1.100:9009/env0.bin
+```
+
+### 4.5 生成两份新 env（电脑上）
+
+第一条 bootcmd：先尝试从 kernel2 启动内存版，失败回退 `zxboot`（原厂）：
+
+```bash
+python fw_tool.py env env0.bin "nand read 0x88000000 0x4700000 0x1000000; bootm 0x88000000#config-1; zxboot" env_stage1.bin
+```
+
+第二条 bootcmd：正式内核在 kernel1（0x1700000）：
+
+```bash
+python fw_tool.py env env0.bin "nand read 0x88000000 0x1700000 0x1000000; bootm 0x88000000#config-1; zxboot" env_stage2.bin
+```
+
+脚本会保留你的其它环境变量，只改 `bootcmd` 并重算 CRC32。
+
+---
+
+## 5. 打开原厂写保护
+
+在光猫 telnet 里：
+
+```bash
+touch /userconfig/nanddebug
+echo 2 > /proc/zteinfo/factory/factorymode
+cat /proc/zteinfo/factory/factorymode     # 必须输出 2
+```
+
+> 值必须是 **2**（写 1 无效），且 `/userconfig/nanddebug` 必须存在。否则 `nand kwrite` 会报 `issafemode` 并拒绝写入。
+
+---
+
+## 6. 把内存版写进 kernel2 槽（0x4700000）
+
+```bash
+curl -o /upgtempfile/initramfs2_16m.bin http://192.168.1.100:9009/initramfs2_16m.bin
+md5sum /upgtempfile/initramfs2_16m.bin      # 与电脑端一致
+
+nand kerase /dev/mtd10 0x0 0x1000000
+nand kwrite /dev/mtd10 0x0 0x1000000 /upgtempfile/initramfs2_16m.bin
+nand kread  /dev/mtd10 0x0 0x1000000 /tmp/chk.bin
+md5sum /tmp/chk.bin                         # 必须与源文件一致
+```
+
+> kernel2 槽（0x4700000）是原厂 B 槽，写坏不影响原厂启动（A 槽 kernel1 未动）。
+
+---
+
+## 7. 写 env_stage1 并第一次重启
+
+```bash
+curl -o /upgtempfile/env_stage1.bin http://192.168.1.100:9009/env_stage1.bin
+nand kerase /dev/mtd1 0x280000 0x20000
+nand kwrite /dev/mtd1 0x280000 0x20000 /upgtempfile/env_stage1.bin
+nand kread  /dev/mtd1 0x280000 0x20000 /tmp/envchk.bin
+md5sum /tmp/envchk.bin                      # 与 env_stage1.bin 一致
+
+reboot
+```
+
+等约 40 秒，然后：
+
+```bash
+ping 192.168.1.1
+ssh root@192.168.1.1       # 内存版 root 无密码
+cat /proc/mtd
+```
+
+应该看到新分区表：
+
+```
+mtd6: 01000000 "kernel"
+mtd7: 0d800000 "ubi"
+mtd8: 00100000 "bbt_reserved"
+```
+
+**如果 40 秒后仍无响应**：拔电重启，`zxboot` 会回原厂；回到第 3 节检查 `initramfs2_16m.bin` 是否生成正确、第 6 节 md5 是否一致。
+
+---
+
+## 8. 在内存版里写 env_stage2（bootcmd 指向 0x1700000）
+
+内存版里没有 `curl`，用 `wget`；写 env 用 `dd`（内存版的 DTB 已把 u-boot 分区改成可写）：
+
+```bash
+wget -O /tmp/env_stage2.bin http://192.168.1.100:9009/env_stage2.bin
+md5sum /tmp/env_stage2.bin                  # 与电脑端一致
+
+flash_erase /dev/mtd0 0x280000 1
+dd if=/tmp/env_stage2.bin of=/dev/mtd0 bs=131072 seek=20 conv=notrunc
+dd if=/dev/mtd0 bs=131072 skip=20 count=1 2>/dev/null | md5sum
+```
+
+最后一个 md5 必须等于 `env_stage2.bin` 的 md5。
+
+> **两个容易出人命的地方**：
+> - `flash_erase` 的第三个参数是**块数**，不是字节数：0x280000 处只擦 1 块（128KB）；
+> - `dd` 的 `seek` 单位是 `bs`：`0x280000 = 20 × 131072`（或 `1280 × 2048`）。算错会写进 U-Boot 代码区。
+
+---
+
+## 9. 格式化 UBI + sysupgrade
+
+```bash
+ubidetach -m 7 2>/dev/null || true
+ubiformat /dev/mtd7 -y
+
+wget -O /tmp/sysupgrade_patched.bin http://192.168.1.100:9009/sysupgrade_patched.bin
+md5sum /tmp/sysupgrade_patched.bin          # 与电脑端一致
+
+sysupgrade -n /tmp/sysupgrade_patched.bin
+```
+
+sysupgrade 会：把新内核写进 mtd6（0x1700000）、在 mtd7 上建 UBI（rootfs 静态卷 + rootfs_data）、写入 squashfs，然后自动重启。
+
+---
+
+## 10. 第二次重启：验证
+
+等约 40 秒：
+
+```bash
+ping 192.168.1.1
+ssh root@192.168.1.1
+cat /proc/cmdline
+# console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs
+
+mount | grep -E 'rom|overlay'
+# /dev/root on /rom type squashfs (ro,...)
+# /dev/ubi0_1 on /overlay type ubifs (rw,...)
+
+df -h /overlay
+# 约 179M，可用 174M
+```
+
+浏览器打开 **http://192.168.1.1**（LuCI 中文界面），首次登录设置密码即可。
+
+---
+
+## 11. 刷完后配置
+
+1. **PON**：LuCI → PON 设置，填 LOID / LOID 密码（可从原厂 `usercfg` 备份里找），按线路选模式（电信 10G-EPON 或 XGPON），保存后重启一次；
+2. **WAN**：VLAN + PPPoE（或桥接）；
+3. **验证**：拨号、IPv6、2.5G 口速率。
+
+---
+
+## 12. 以后升级官方新包
+
+官方新 `sysupgrade.bin` 的内核同样没有 `root=`，**直接刷会静默不启动**。升级前用同一个脚本转制一次：
+
+```bash
+python fw_tool.py kernel 新包.bin new_kernel.fit
+python fw_tool.py repack 新包.bin new_kernel.fit new_sysupgrade.bin
+# 然后在设备上 sysupgrade -n new_sysupgrade.bin
+```
+
+（若新包的内核布局/分区有变化，脚本会因找不到 65 字节 cmdline 或 `kernel-1` 连接点而报错，此时不要刷。）
+
+---
+
+## 13. 失败与救砖（TTL）
+
+如果第二次重启后无 DHCP、无 ping、无 LuCI：软件启动链断了，只能 TTL。要点：
+
+- 板子背面二维码上方 4 针焊盘：3.3V（不接）、TXD、RXD、GND，115200 8N1；
+- 上电瞬间敲回车进 `=>`；
+- 恢复原厂（用第 4 节的整片备份）：
+  ```
+  setenv ipaddr 192.168.1.1
+  setenv serverip 192.168.1.100
+  tftpboot 0x88000000 mtd0.bin
+  nand erase 0x0 0x10000000
+  nand write 0x88000000 0x0 0x10000000
+  reset
+  ```
+- 只恢复原厂系统时，`kernel1`(0x1700000, 48M) 和 `plugin_data`(0x9700000, 104M) 从整片备份里切出再写回即可；
+- 恢复原厂 env：写回第 4 节导出的 `env0.bin`（`nand erase 0x280000 0x20000` + `nand write`），或直接 `setenv bootcmd zxboot; saveenv`。
+
+---
+
+## 附录：`fw_tool.py`（唯一需要的脚本，存成这个文件名即可）
+
+```python
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""F7005TV3 不拆机刷机辅助工具（纯标准库）
+
+子命令：
+  init   <initramfs.itb> <out.bin>              内存版：DTB 去掉只读 + 补齐 16MiB
+  kernel <sysupgrade.bin> <out.fit>            内核：替换 65 字节内置 cmdline + 重算 FIT hash
+  repack <sysupgrade.bin> <kernel.fit> <out.bin>  把新内核装回 sysupgrade 包
+  env    <env.bin> <bootcmd> <out.bin>         改 U-Boot env 扇区的 bootcmd 并重算 CRC32
+  serve  <port> <dir>                          简易 HTTP 服务（GET 下载 / PUT 接收备份）
+"""
+import sys, io, os, gzip, zlib, hashlib, struct, tarfile
+
+OLD_CMDLINE = b"earlycon console=ttyAMA0,115200n8 rootfstype=squashfs ro rootwait"
+NEW_CMDLINE = b"console=ttyAMA0,115200 root=/dev/ubiblock0_0 ubi.block=0,rootfs"
+ENV_SIZE = 0x20000
+
+
+# ---------------- FDT ----------------
+
+class Node:
+    def __init__(self, name, parent=None):
+        self.name = name
+        self.parent = parent
+        self.props = {}
+        self.children = []
+
+
+def parse_fdt(d):
+    h = struct.unpack(">10I", d[:40])
+    if h[0] != 0xD00DFEED:
+        raise ValueError("not FDT")
+    strings = d[h[3]:h[3] + h[8]]
+    s = d[h[2]:h[2] + h[9]]
+
+    def sname(o):
+        e = strings.find(b"\x00", o)
+        return strings[o:e].decode("latin-1")
+
+    root = Node("")
+    cur = root
+    pos = 0
+    while pos < len(s):
+        tok = struct.unpack(">I", s[pos:pos + 4])[0]
+        pos += 4
+        if tok == 1:
+            e = s.find(b"\x00", pos)
+            n = Node(s[pos:e].decode("latin-1"), cur)
+            cur.children.append(n)
+            cur = n
+            pos = (e + 1 + 3) & ~3
+        elif tok == 2:
+            cur = cur.parent
+        elif tok == 3:
+            ln, no = struct.unpack(">II", s[pos:pos + 8])
+            pos += 8
+            cur.props[sname(no)] = s[pos:pos + ln]
+            pos = (pos + ln + 3) & ~3
+        elif tok == 9:
+            break
+    if len(root.children) == 1 and root.children[0].name == "":
+        r = root.children[0]
+        r.parent = None
+        return r
+    return root
+
+
+def fdt_strings(d):
+    h = struct.unpack(">10I", d[:40])
+    sb = d[h[3]:h[3] + h[8]]
+    m = {}
+    for off in range(len(sb)):
+        if off == 0 or sb[off - 1] == 0:
+            e = sb.find(b"\x00", off)
+            if e < 0:
+                break
+            m.setdefault(sb[off:e].decode("latin-1"), off)
+    return sb, m
+
+
+def fdt_dump(root, base_strings, base_map):
+    stridx = dict(base_map)
+    strings = bytearray(base_strings)
+
+    def sget(name):
+        if name not in stridx:
+            stridx[name] = len(strings)
+            strings.extend(name.encode("latin-1") + b"\x00")
+        return stridx[name]
+
+    out = bytearray()
+
+    def emit(node):
+        out.extend(struct.pack(">I", 1))
+        out.extend(node.name.encode("latin-1") + b"\x00")
+        while len(out) % 4:
+            out.append(0)
+        for name, val in node.props.items():
+            out.extend(struct.pack(">III", 3, len(val), sget(name)))
+            out.extend(val)
+            while len(out) % 4:
+                out.append(0)
+        for c in node.children:
+            emit(c)
+        out.extend(struct.pack(">I", 2))
+
+    emit(root)
+    out.extend(struct.pack(">I", 9))
+    while len(out) % 4:
+        out.append(0)
+    off_struct = 40 + 16
+    off_strings = off_struct + len(out)
+    total = off_strings + len(strings)
+    return struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, 40, 17, 16, 0,
+                       len(strings), len(out)) + b"\x00" * 16 + bytes(out) + bytes(strings)
+
+
+# ---------------- 子命令 ----------------
+
+def cmd_init(src, dst):
+    d = open(src, "rb").read()
+    root = parse_fdt(d)
+    ss, smap = fdt_strings(d)
+    imgs = [c for c in root.children if c.name == "images"][0]
+    fn = [c for c in imgs.children if c.name == "fdt-1"][0]
+    fdt = fn.props["data"]
+    froot = parse_fdt(fdt)
+    fss, fsmap = fdt_strings(fdt)
+    removed = []
+
+    def walk(n):
+        if "label" in n.props and "read-only" in n.props:
+            lab = n.props["label"].rstrip(b"\x00").decode("latin-1")
+            if lab not in ("bbt_reserved",):
+                del n.props["read-only"]
+                removed.append(lab)
+        for c in n.children:
+            walk(c)
+
+    walk(froot)
+    new_fdt = fdt_dump(froot, fss, fsmap)
+    fn.props["data"] = new_fdt
+    for h in fn.children:
+        algo = h.props.get("algo", b"").rstrip(b"\x00")
+        if algo == b"crc32":
+            h.props["value"] = zlib.crc32(new_fdt).to_bytes(4, "big")
+        elif algo == b"sha1":
+            h.props["value"] = hashlib.sha1(new_fdt).digest()
+    out = fdt_dump(root, ss, smap)
+    out = out + b"\xff" * (0x1000000 - len(out))
+    open(dst, "wb").write(out)
+    print("init ok", dst, len(out), "removed read-only:", removed)
+
+
+def cmd_kernel(src, dst):
+    t = tarfile.open(src)
+    name = [n for n in t.getnames() if n.endswith("/kernel")][0]
+    d = t.extractfile(name).read()
+    root = parse_fdt(d)
+    ss, smap = fdt_strings(d)
+    imgs = [c for c in root.children if c.name == "images"][0]
+    kn = [c for c in imgs.children if c.name == "kernel-1"][0]
+    raw = gzip.decompress(kn.props["data"])
+    if raw.count(OLD_CMDLINE) < 1:
+        raise SystemExit("未找到内置 cmdline")
+    new = NEW_CMDLINE + b"\x00" * (len(OLD_CMDLINE) - len(NEW_CMDLINE))
+    raw2 = raw.replace(OLD_CMDLINE, new)
+    data2 = gzip.compress(raw2, compresslevel=9, mtime=0)
+    kn.props["data"] = data2
+    for h in kn.children:
+        algo = h.props.get("algo", b"").rstrip(b"\x00")
+        if algo == b"crc32":
+            h.props["value"] = zlib.crc32(data2).to_bytes(4, "big")
+        elif algo == b"sha1":
+            h.props["value"] = hashlib.sha1(data2).digest()
+    out = fdt_dump(root, ss, smap)
+    open(dst, "wb").write(out)
+    print("kernel ok", dst, len(out), "md5", hashlib.md5(out).hexdigest())
+
+
+def cmd_repack(src, kernel, dst):
+    tf = tarfile.open(src)
+    names = tf.getnames()
+    boards = sorted({n.split("/")[0] for n in names if "/" in n})
+    if len(boards) != 1:
+        raise SystemExit("tar 结构异常: %s" % boards)
+    board = boards[0]
+    k = open(kernel, "rb").read()
+    root = tf.extractfile(board + "/root").read()
+    control = tf.extractfile(board + "/CONTROL").read()
+    buf = io.BytesIO()
+    t = tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT)
+    for name, data, mode in ((board + "/", b"", 0o755), (board + "/CONTROL", control, 0o644),
+                             (board + "/kernel", k, 0o644), (board + "/root", root, 0o644)):
+        ti = tarfile.TarInfo(name)
+        ti.size = len(data)
+        ti.mode = mode
+        ti.mtime = 1765200000
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        t.addfile(ti, io.BytesIO(data))
+    t.close()
+    out = buf.getvalue()
+    open(dst, "wb").write(out)
+    print("repack ok", dst, len(out), "md5", hashlib.md5(out).hexdigest(), "board", board)
+
+
+def cmd_env(src, bootcmd, dst):
+    d = open(src, "rb").read()
+    sector = d[:ENV_SIZE]
+    body = bytearray(sector[4:4 + (ENV_SIZE - 4)])
+    entries = [e for e in bytes(body).split(b"\x00") if e]
+    key = b"bootcmd="
+    done = False
+    for i, e in enumerate(entries):
+        if e.startswith(key):
+            entries = key + bootcmd.encode()
+            done = True
+    if not done:
+        entries.append(key + bootcmd.encode())
+    nb = b"\x00".join(entries) + b"\x00"
+    if len(nb) > ENV_SIZE - 4:
+        raise SystemExit("env 太长")
+    nb = nb + b"\x00" * (ENV_SIZE - 4 - len(nb))
+    crc = zlib.crc32(nb) & 0xFFFFFFFF
+    out = struct.pack("<I", crc) + nb
+    open(dst, "wb").write(out)
+    print("env ok", dst, "crc", hex(crc), "bootcmd:", bootcmd)
+
+
+def cmd_serve(port, root):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            print("[http] " + (fmt % a), flush=True)
+
+        def _p(self):
+            return os.path.join(root, os.path.basename(self.path.split("?")[0].lstrip("/")))
+
+        def do_GET(self):
+            p = self._p()
+            if not os.path.isfile(p):
+                self.send_response(404)
+                self.end_headers()
+                return
+            size = os.path.getsize(p)
+            self.send_response(200)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            with open(p, "rb") as f:
+                while True:
+                    c = f.read(1 << 20)
+                    if not c:
+                        break
+                    self.wfile.write(c)
+
+        def do_PUT(self):
+            p = self._p()
+            ln = int(self.headers.get("Content-Length", "0"))
+            with open(p, "wb") as f:
+                while ln > 0:
+                    c = self.rfile.read(min(1 << 20, ln))
+                    if not c:
+                        break
+                    f.write(c)
+                    ln -= len(c)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            print("[http] PUT", p, os.path.getsize(p), flush=True)
+
+    print("[http] listening 0.0.0.0:%s dir=%s" % (port, root), flush=True)
+    ThreadingHTTPServer(("0.0.0.0", int(port)), H).serve_forever()
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 1
+    c = sys.argv[1]
+    if c == "init":
+        cmd_init(sys.argv[2], sys.argv[3])
+    elif c == "kernel":
+        cmd_kernel(sys.argv[2], sys.argv[3])
+    elif c == "repack":
+        cmd_repack(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif c == "env":
+        cmd_env(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif c == "serve":
+        cmd_serve(sys.argv[2], sys.argv[3])
+    else:
+        print(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
